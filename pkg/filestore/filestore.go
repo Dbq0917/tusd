@@ -14,6 +14,8 @@ package filestore
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -131,12 +133,17 @@ func (store FileStore) NewUpload(ctx context.Context, info handler.FileInfo) (ha
 		info:         info,
 		infoPath:     infoPath,
 		binPath:      binPath,
+		ledgerPath:   ledgerPathFor(infoPath),
 		dirModePerm:  store.DirModePerm,
 		fileModePerm: store.FileModePerm,
 	}
 
 	// writeInfo creates the file by itself if necessary
 	if err := upload.writeInfo(); err != nil {
+		return nil, err
+	}
+	// An empty ledger marks the new upload as accounting-enabled.
+	if err := touchFile(upload.ledgerPath, store.FileModePerm); err != nil {
 		return nil, err
 	}
 
@@ -150,16 +157,8 @@ func (store FileStore) GetUpload(ctx context.Context, id string) (handler.Upload
 		// directory cannot belong to an existing upload.
 		return nil, handler.ErrNotFound
 	}
-	data, err := os.ReadFile(infoPath)
+	info, err := readUploadInfo(infoPath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			// Interpret os.ErrNotExist as 404 Not Found
-			err = handler.ErrNotFound
-		}
-		return nil, err
-	}
-	var info handler.FileInfo
-	if err := json.Unmarshal(data, &info); err != nil {
 		return nil, err
 	}
 
@@ -175,21 +174,27 @@ func (store FileStore) GetUpload(ctx context.Context, id string) (handler.Upload
 		binPath = store.defaultBinPath(info.ID)
 	}
 
-	stat, err := os.Stat(binPath)
-	if err != nil {
-		if os.IsNotExist(err) {
+	if _, statErr := os.Stat(binPath); statErr != nil {
+		if os.IsNotExist(statErr) {
 			// Interpret os.ErrNotExist as 404 Not Found
-			err = handler.ErrNotFound
+			return nil, handler.ErrNotFound
 		}
-		return nil, err
+		return nil, statErr
 	}
 
-	info.Offset = stat.Size()
+	// The ledger is the source of truth for the committed offset. Recovery
+	// also cuts off any bytes that reached the data file without an accounting
+	// record (for example a chunk in flight when the process was killed).
+	info.Offset, err = recoverCommittedOffset(binPath, infoPath, store.FileModePerm)
+	if err != nil {
+		return nil, err
+	}
 
 	return &fileUpload{
 		info:         info,
 		binPath:      binPath,
 		infoPath:     infoPath,
+		ledgerPath:   ledgerPathFor(infoPath),
 		dirModePerm:  store.DirModePerm,
 		fileModePerm: store.FileModePerm,
 	}, nil
@@ -289,6 +294,9 @@ type fileUpload struct {
 	infoPath string
 	// binPath is the path to the binary file (which has no extension)
 	binPath string
+	// ledgerPath is the path to the append-only chunk ledger used as the
+	// durable cursor and accounting record.
+	ledgerPath string
 
 	dirModePerm  fs.FileMode
 	fileModePerm fs.FileMode
@@ -299,6 +307,36 @@ func (upload *fileUpload) GetInfo(ctx context.Context) (handler.FileInfo, error)
 }
 
 func (upload *fileUpload) WriteChunk(ctx context.Context, offset int64, src io.Reader) (int64, error) {
+	if offset < 0 {
+		return 0, handler.ErrMismatchOffset
+	}
+
+	// The ledger cursor is the only accepted position. A PATCH carrying an
+	// offset before or after the last confirmed segment can never overwrite
+	// or rewind data that has already been accounted for.
+	records, err := readLedger(upload.ledgerPath)
+	if err != nil {
+		return 0, err
+	}
+	cursor := ledgerCursor(records)
+	if offset != cursor {
+		return 0, handler.ErrMismatchOffset
+	}
+
+	// Enforce the declared upload length at the storage layer as well. The
+	// HTTP handler already caps the request body; this keeps a direct store
+	// caller from persisting an extra tail.
+	chunkReader := io.Reader(src)
+	var guard *cappedReader
+	if !upload.info.SizeIsDeferred && upload.info.Size > 0 {
+		remaining := upload.info.Size - offset
+		if remaining <= 0 {
+			return 0, handler.ErrSizeExceeded
+		}
+		guard = &cappedReader{reader: src, limit: remaining}
+		chunkReader = guard
+	}
+
 	file, err := os.OpenFile(upload.binPath, os.O_WRONLY|os.O_APPEND, upload.fileModePerm)
 	if err != nil {
 		return 0, err
@@ -306,14 +344,50 @@ func (upload *fileUpload) WriteChunk(ctx context.Context, offset int64, src io.R
 	// Avoid the use of defer file.Close() here to ensure no errors are lost
 	// See https://github.com/tus/tusd/issues/698.
 
-	n, err := io.Copy(file, src)
-	upload.info.Offset += n
-	if err != nil {
-		file.Close()
+	// Data is written and digested first; the ledger record is appended only
+	// after the bytes are durable.
+	hasher := sha256.New()
+	n, copyErr := io.Copy(file, io.TeeReader(chunkReader, hasher))
+	syncErr := file.Sync()
+	closeErr := file.Close()
+
+	if copyErr != nil || syncErr != nil || closeErr != nil {
+		// The chunk did not complete durably, so it must not be accounted.
+		// Roll the data file back to the last confirmed cursor immediately.
+		_ = os.Truncate(upload.binPath, offset)
+		switch {
+		case copyErr != nil:
+			return n, copyErr
+		case syncErr != nil:
+			return n, syncErr
+		default:
+			return n, closeErr
+		}
+	}
+
+	if guard != nil && guard.overflow {
+		// More bytes arrived than the declared length allows: discard the
+		// whole chunk instead of keeping the trailing bytes.
+		_ = os.Truncate(upload.binPath, offset)
+		return n, handler.ErrSizeExceeded
+	}
+
+	record := ledgerRecord{
+		Seq:    int64(len(records)) + 1,
+		Offset: offset,
+		Length: n,
+		SHA256: hex.EncodeToString(hasher.Sum(nil)),
+	}
+	if err := appendLedgerRecord(upload.ledgerPath, record, upload.fileModePerm); err != nil {
+		// Accounting failed: leave no unaccounted bytes behind.
+		_ = os.Truncate(upload.binPath, offset)
 		return n, err
 	}
 
-	return n, file.Close()
+	// The committed cursor is the ledger end; update the in-memory view so
+	// GetInfo on this upload instance reports the new position immediately.
+	upload.info.Offset = offset + n
+	return n, nil
 }
 
 func (upload *fileUpload) GetReader(ctx context.Context) (io.ReadCloser, error) {
@@ -324,54 +398,88 @@ func (upload *fileUpload) Terminate(ctx context.Context) error {
 	// We ignore errors indicating that the files cannot be found because we want
 	// to delete them anyways. The files might be removed by a cron job for cleaning up
 	// or some file might have been removed when tusd crashed during the termination.
-	err := os.Remove(upload.binPath)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-
-	err = os.Remove(upload.infoPath)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	for _, path := range []string{
+		upload.binPath,
+		upload.infoPath,
+		upload.ledgerPath,
+		upload.infoPath + infoBackupSuffix,
+		upload.infoPath + infoTempSuffix,
+	} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 
 	return nil
 }
 
-func (upload *fileUpload) ConcatUploads(ctx context.Context, uploads []handler.Upload) (err error) {
+func (upload *fileUpload) ConcatUploads(ctx context.Context, uploads []handler.Upload) error {
 	file, err := os.OpenFile(upload.binPath, os.O_WRONLY|os.O_APPEND, upload.fileModePerm)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		// Ensure that close error is propagated, if it occurs.
-		// See https://github.com/tus/tusd/issues/698.
-		cerr := file.Close()
-		if err == nil {
-			err = cerr
-		}
-	}()
 
+	type concatPart struct {
+		length int64
+		digest string
+	}
+	var parts []concatPart
 	for _, partialUpload := range uploads {
-		if err := partialUpload.(*fileUpload).appendTo(file); err != nil {
-			return err
+		length, digest, copyErr := partialUpload.(*fileUpload).appendToHashed(file)
+		if copyErr != nil {
+			file.Close()
+			return copyErr
 		}
+		parts = append(parts, concatPart{length: length, digest: digest})
 	}
 
-	return
-}
+	if err := file.Sync(); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
 
-func (upload *fileUpload) appendTo(file *os.File) error {
-	src, err := os.Open(upload.binPath)
+	// Account every concatenated segment so the ledger cursor remains the
+	// source of truth for the combined upload.
+	records, err := readLedger(upload.ledgerPath)
 	if err != nil {
 		return err
 	}
-
-	if _, err := io.Copy(file, src); err != nil {
-		src.Close()
-		return err
+	cursor := ledgerCursor(records)
+	seq := int64(len(records))
+	for _, part := range parts {
+		seq++
+		record := ledgerRecord{
+			Seq:    seq,
+			Offset: cursor,
+			Length: part.length,
+			SHA256: part.digest,
+		}
+		if err := appendLedgerRecord(upload.ledgerPath, record, upload.fileModePerm); err != nil {
+			return err
+		}
+		cursor += part.length
 	}
 
-	return src.Close()
+	upload.info.Offset = cursor
+	return nil
+}
+
+func (upload *fileUpload) appendToHashed(dst *os.File) (int64, string, error) {
+	src, err := os.Open(upload.binPath)
+	if err != nil {
+		return 0, "", err
+	}
+	defer src.Close()
+
+	hasher := sha256.New()
+	n, err := io.Copy(dst, io.TeeReader(src, hasher))
+	if err != nil {
+		return n, "", err
+	}
+	return n, hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
 func (upload *fileUpload) DeclareLength(ctx context.Context, length int64) error {
@@ -380,13 +488,16 @@ func (upload *fileUpload) DeclareLength(ctx context.Context, length int64) error
 	return upload.writeInfo()
 }
 
-// writeInfo updates the entire information. Everything will be overwritten.
+// writeInfo persists the entire metadata atomically: the new JSON is written
+// to a temp file and fsynced, the previous .info is kept as one .bak
+// generation, and the temp file is renamed into place. A crash mid-replace
+// leaves the previous metadata readable via the backup fallback in GetUpload.
 func (upload *fileUpload) writeInfo() error {
 	data, err := json.Marshal(upload.info)
 	if err != nil {
 		return err
 	}
-	return createFile(upload.infoPath, upload.dirModePerm, upload.fileModePerm, data)
+	return atomicWriteFile(upload.infoPath, upload.dirModePerm, upload.fileModePerm, data)
 }
 
 func (upload *fileUpload) FinishUpload(ctx context.Context) error {
